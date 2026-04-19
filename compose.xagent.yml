@@ -1,0 +1,109 @@
+services:
+  app:
+    image: langwatch/langwatch:latest
+    environment:
+      SKIP_ENV_VALIDATION: true
+      DISABLE_PII_REDACTION: true
+      DATABASE_URL: postgresql://prisma:prisma@postgres:5432/mydb?schema=mydb
+      ELASTICSEARCH_NODE_URL: http://opensearch:9200
+      IS_OPENSEARCH: "true"
+      REDIS_URL: redis://redis:6379
+      INSTALL_METHOD: docker
+      NODE_ENV: production
+      START_WORKERS: true
+    env_file:
+      - langwatch/.env
+    pull_policy: missing
+    ports:
+      - "5560:5560"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+    networks:
+      - langwatch-internal
+      - tool-server-network
+
+  postgres:
+    image: postgres:16
+    restart: always
+    environment:
+      POSTGRES_DB: mydb
+      POSTGRES_USER: prisma
+      POSTGRES_PASSWORD: prisma
+    ports:
+      - "5433:5432"
+    volumes:
+      - lw-xagent-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prisma -d mydb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - langwatch-internal
+
+  redis:
+    image: redis:alpine
+    ports:
+      - "6381:6379"
+    volumes:
+      - lw-xagent-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - langwatch-internal
+
+  opensearch:
+    image: langwatch/opensearch-lite:latest
+    pull_policy: missing
+    environment:
+      - discovery.type=single-node
+      - DISABLE_SECURITY_PLUGIN=true
+      - "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m"
+      - "cluster.routing.allocation.disk.threshold_enabled=false"
+      - "bootstrap.memory_lock=false"
+      - "node.store.allow_mmap=false"
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=Some-random-password-which-is-greater-than-16-chars-long~
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    ports:
+      - "9200:9200"
+    volumes:
+      - lw-xagent-opensearch-data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200 || exit 1"]
+      interval: 30s
+      timeout: 30s
+      retries: 10
+      start_period: 120s
+    deploy:
+      resources:
+        limits:
+          memory: 768m
+          cpus: "1.0"
+    restart: always
+    networks:
+      - langwatch-internal
+
+volumes:
+  lw-xagent-db-data:
+  lw-xagent-redis-data:
+  lw-xagent-opensearch-data:
+
+networks:
+  langwatch-internal:
+    driver: bridge
+  tool-server-network:
+    external: true

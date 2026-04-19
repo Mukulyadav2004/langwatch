@@ -32,6 +32,7 @@ import {
   Guardrails,
 } from "./Evaluations";
 import { Events } from "./Events";
+import { ImprovementHypotheses } from "./ImprovementHypotheses";
 import { SequenceDiagramContainer } from "./SequenceDiagram";
 import { ShareButton } from "./ShareButton";
 import { SpanTree } from "./SpanTree";
@@ -100,7 +101,11 @@ export function TraceDetails(props: {
     } else {
       setEvaluationsCheckInterval(undefined);
     }
-  }, [evaluations.data, evaluationsPollingStart, trace.data?.timestamps.inserted_at]);
+  }, [
+    evaluations.data,
+    evaluationsPollingStart,
+    trace.data?.timestamps.inserted_at,
+  ]);
 
   const anyGuardrails = !!evaluations.data?.some((x) => x.is_guardrail);
 
@@ -108,6 +113,7 @@ export function TraceDetails(props: {
     ...(canViewMessages ? ["messages"] : []),
     ...(!isLiteMember ? ["traceDetails"] : []),
     ...(!isLiteMember ? ["sequenceDiagram"] : []),
+    ...(!isLiteMember ? ["improvementHypotheses"] : []),
     ...(anyGuardrails ? ["guardrails"] : []),
     "evaluations",
     "events",
@@ -124,19 +130,19 @@ export function TraceDetails(props: {
       setTimeout(() => {
         void router.replace(
           "?" +
-          qs.stringify(
-            {
-              ...Object.fromEntries(
-                Object.entries(router.query).filter(
-                  ([key]) => !key.startsWith("drawer.selectedTab"),
+            qs.stringify(
+              {
+                ...Object.fromEntries(
+                  Object.entries(router.query).filter(
+                    ([key]) => !key.startsWith("drawer.selectedTab"),
+                  ),
                 ),
-              ),
-              drawer: {
-                selectedTab: tab,
+                drawer: {
+                  selectedTab: tab,
+                },
               },
-            },
-            { allowDots: true },
-          ),
+              { allowDots: true },
+            ),
         );
       }, 100);
     },
@@ -340,6 +346,11 @@ export function TraceDetails(props: {
             {!isLiteMember && (
               <Tabs.Trigger value="sequenceDiagram">Sequence</Tabs.Trigger>
             )}
+            {!isLiteMember && (
+              <Tabs.Trigger value="improvementHypotheses">
+                Improvement Hypotheses
+              </Tabs.Trigger>
+            )}
             {anyGuardrails && (
               <Tabs.Trigger value="guardrails">
                 Guardrails
@@ -410,6 +421,11 @@ export function TraceDetails(props: {
         >
           {selectedTab === "sequenceDiagram" && (
             <SequenceDiagramContainer traceId={props.traceId} />
+          )}
+        </Tabs.Content>
+        <Tabs.Content value="improvementHypotheses" paddingX={6} paddingY={4}>
+          {selectedTab === "improvementHypotheses" && (
+            <ImprovementHypotheses traceId={props.traceId} />
           )}
         </Tabs.Content>
         {anyGuardrails && (

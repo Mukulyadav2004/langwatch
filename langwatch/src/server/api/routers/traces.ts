@@ -9,18 +9,23 @@ import {
   publicProcedure,
 } from "~/server/api/trpc";
 import { getApp } from "~/server/app-layer/app";
+import { ImprovementHypothesesService } from "~/server/improvement-hypotheses/improvement-hypotheses.service";
 import { formatSpansDigest } from "~/server/tracer/spanToReadableSpan";
 import { TraceService } from "~/server/traces/trace.service";
 import { createLogger } from "~/utils/logger/server";
 import { evaluatorsSchema } from "../../evaluations/evaluators.zod.generated";
-import { evaluatePreconditions, buildPreconditionTraceDataFromTrace, checkEvaluatorRequiredFields } from "../../evaluations/preconditions";
-import { checkPreconditionSchema } from "../../evaluations/types";
-import { checkPermissionOrPubliclyShared, checkProjectPermission } from "../rbac";
-import { getUserProtectionsForProject } from "../utils";
 import {
-  getAllForProjectInput,
-  tracesFilterInput,
-} from "./traces.schemas";
+  evaluatePreconditions,
+  buildPreconditionTraceDataFromTrace,
+  checkEvaluatorRequiredFields,
+} from "../../evaluations/preconditions";
+import { checkPreconditionSchema } from "../../evaluations/types";
+import {
+  checkPermissionOrPubliclyShared,
+  checkProjectPermission,
+} from "../rbac";
+import { getUserProtectionsForProject } from "../utils";
+import { getAllForProjectInput, tracesFilterInput } from "./traces.schemas";
 
 export { getAllForProjectInput };
 
@@ -109,6 +114,62 @@ export const tracesRouter = createTRPCRouter({
         input.projectId,
         input.traceIds,
         protections,
+      );
+    }),
+
+  getImprovementHypotheses: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string(),
+        traceId: z.string().optional(),
+        traceIds: z.array(z.string()).optional(),
+        maxHypothesesPerCluster: z.number().min(1).max(5).optional(),
+        minClusterSize: z.number().min(1).max(20).optional(),
+        evaluationScoreThreshold: z.number().min(0).max(1).optional(),
+      }),
+    )
+    .use(checkProjectPermission("traces:view"))
+    .query(async ({ input, ctx }) => {
+      const protections = await getUserProtectionsForProject(ctx, {
+        projectId: input.projectId,
+      });
+
+      const traceIds = [
+        ...(input.traceId ? [input.traceId] : []),
+        ...(input.traceIds ?? []),
+      ];
+
+      if (traceIds.length === 0) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Provide at least one trace ID.",
+        });
+      }
+
+      const uniqueTraceIds = [...new Set(traceIds)];
+      const traceService = TraceService.create(ctx.prisma);
+      const traces = await traceService.getTracesWithSpans(
+        input.projectId,
+        uniqueTraceIds,
+        protections,
+      );
+      const evaluationsByTraceId = await traceService.getEvaluationsMultiple(
+        input.projectId,
+        uniqueTraceIds,
+        protections,
+      );
+
+      const hypothesesService = new ImprovementHypothesesService();
+      return hypothesesService.generate(
+        traces.map((trace) => ({
+          ...trace,
+          evaluations: evaluationsByTraceId[trace.trace_id] ?? [],
+        })),
+        {
+          maxHypothesesPerCluster: input.maxHypothesesPerCluster,
+          minClusterSize: input.minClusterSize,
+          evaluationScoreThreshold: input.evaluationScoreThreshold,
+        },
       );
     }),
 
@@ -237,9 +298,7 @@ export const tracesRouter = createTRPCRouter({
     }),
 
   getFormattedSpansDigest: protectedProcedure
-    .input(
-      z.object({ projectId: z.string(), traceIds: z.array(z.string()) }),
-    )
+    .input(z.object({ projectId: z.string(), traceIds: z.array(z.string()) }))
     .use(checkProjectPermission("traces:view"))
     .query(async ({ input, ctx }) => {
       const { projectId, traceIds } = input;
@@ -255,7 +314,12 @@ export const tracesRouter = createTRPCRouter({
       );
 
       return Object.fromEntries(
-        await Promise.all(traces.map(async (t) => [t.trace_id, await formatSpansDigest(t.spans ?? [])])),
+        await Promise.all(
+          traces.map(async (t) => [
+            t.trace_id,
+            await formatSpansDigest(t.spans ?? []),
+          ]),
+        ),
       );
     }),
 
@@ -378,23 +442,21 @@ export const tracesRouter = createTRPCRouter({
         protections,
       );
 
-      const passedPreconditions = traceWithSpans.filter(
-        (trace) => {
-          if (!evaluatorType) return false;
-          const spans = trace.spans ?? [];
-          const requiredFieldsMet = checkEvaluatorRequiredFields({
-            evaluatorType,
-            spans,
-            expectedOutput: trace.expected_output,
-          });
-          if (!requiredFieldsMet) return false;
-          const traceData = buildPreconditionTraceDataFromTrace({ trace, spans });
-          return evaluatePreconditions({
-            traceData,
-            preconditions,
-          });
-        },
-      );
+      const passedPreconditions = traceWithSpans.filter((trace) => {
+        if (!evaluatorType) return false;
+        const spans = trace.spans ?? [];
+        const requiredFieldsMet = checkEvaluatorRequiredFields({
+          evaluatorType,
+          spans,
+          expectedOutput: trace.expected_output,
+        });
+        if (!requiredFieldsMet) return false;
+        const traceData = buildPreconditionTraceDataFromTrace({ trace, spans });
+        return evaluatePreconditions({
+          traceData,
+          preconditions,
+        });
+      });
       const passedPreconditionsTraceIds = passedPreconditions?.map(
         (trace) => trace.trace_id,
       );

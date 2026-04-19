@@ -3,18 +3,22 @@ import { HTTPException } from "hono/http-exception";
 import { describeRoute } from "hono-openapi";
 import { resolver, validator as zValidator } from "hono-openapi/zod";
 import { z } from "zod";
+import { getAllForProjectInput } from "~/server/api/routers/traces.schemas";
 import { getProtectionsForProject } from "~/server/api/utils";
 import { prisma } from "~/server/db";
-import type { Span, Trace } from "~/server/tracer/types";
 import { formatSpansDigest } from "~/server/tracer/spanToReadableSpan";
-import { generateAsciiTree, formatTraceSummaryDigest } from "~/server/traces/trace-formatting";
+import type { Span, Trace } from "~/server/tracer/types";
 import { enrichTracesWithEvaluations } from "~/server/traces/enrich-evaluations";
 import { TraceService } from "~/server/traces/trace.service";
+import {
+  formatTraceSummaryDigest,
+  generateAsciiTree,
+} from "~/server/traces/trace-formatting";
 import { createLogger } from "~/utils/logger/server";
+import { ImprovementHypothesesService } from "../../../../server/improvement-hypotheses/improvement-hypotheses.service";
 import type { AuthMiddlewareVariables } from "../../middleware";
 import { baseResponses } from "../../shared/base-responses";
 import { coerceToEpoch, flexibleDateSchema } from "../../shared/schemas";
-import { getAllForProjectInput } from "~/server/api/routers/traces.schemas";
 
 const logger = createLogger("langwatch:api:traces");
 
@@ -43,16 +47,114 @@ const traceSearchBodySchema = getAllForProjectInput
       .enum(["digest", "json"])
       .optional()
       .describe(
-        "Output format: 'digest' (AI-readable trace digest) or 'json' (full raw data)"
+        "Output format: 'digest' (AI-readable trace digest) or 'json' (full raw data)",
       ),
     includeSpans: z
       .boolean()
       .optional()
       .describe(
-        "When true, fetches full span data for each trace. Useful for bulk export. Default false."
+        "When true, fetches full span data for each trace. Useful for bulk export. Default false.",
       ),
     llmMode: z.boolean().optional(),
   });
+
+const hypothesesRequestSchema = z
+  .object({
+    traceIds: z.array(z.string()).min(1).max(100).optional(),
+    startDate: flexibleDateSchema.optional(),
+    endDate: flexibleDateSchema.optional(),
+    pageSize: z.number().min(1).max(100).optional(),
+    maxHypothesesPerCluster: z.number().min(1).max(5).optional(),
+    minClusterSize: z.number().min(1).max(20).optional(),
+    evaluationScoreThreshold: z.number().min(0).max(1).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.traceIds?.length) {
+      return;
+    }
+
+    if (!value.startDate || !value.endDate) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "Provide either traceIds or both startDate and endDate to generate hypotheses.",
+      });
+    }
+  });
+
+app.post(
+  "/hypotheses",
+  describeRoute({
+    description:
+      "Generate MVP improvement hypotheses for a project from traces, evaluations, and feedback signals.",
+    responses: {
+      ...baseResponses,
+      200: {
+        description:
+          "Clustered failure modes with ranked improvement hypotheses",
+        content: {
+          "application/json": {
+            schema: resolver(z.object({}).passthrough()),
+          },
+        },
+      },
+    },
+  }),
+  zValidator("json", hypothesesRequestSchema),
+  async (c) => {
+    const project = c.get("project");
+    const body = c.req.valid("json");
+    const protections = await getProtectionsForProject(prisma, {
+      projectId: project.id,
+    });
+    const traceService = TraceService.create(prisma);
+
+    let traces: Trace[];
+    let evaluationsByTraceId: Record<string, Trace["evaluations"]>;
+
+    if (body.traceIds?.length) {
+      traces = await traceService.getTracesWithSpans(
+        project.id,
+        body.traceIds,
+        protections,
+      );
+      evaluationsByTraceId = await traceService.getEvaluationsMultiple(
+        project.id,
+        body.traceIds,
+        protections,
+      );
+    } else {
+      const searchResult = await traceService.getAllTracesForProject(
+        {
+          projectId: project.id,
+          startDate: coerceToEpoch(body.startDate),
+          endDate: coerceToEpoch(body.endDate),
+          pageSize: body.pageSize ?? 50,
+        },
+        protections,
+        {
+          includeSpans: true,
+        },
+      );
+      traces = searchResult.groups.flat() as Trace[];
+      evaluationsByTraceId = searchResult.traceChecks;
+    }
+
+    const hydratedTraces = traces.map((trace) => ({
+      ...trace,
+      evaluations: evaluationsByTraceId[trace.trace_id] ?? [],
+    }));
+
+    const hypothesesService = new ImprovementHypothesesService();
+    const result = hypothesesService.generate(hydratedTraces, {
+      maxHypothesesPerCluster: body.maxHypothesesPerCluster,
+      minClusterSize: body.minClusterSize,
+      evaluationScoreThreshold: body.evaluationScoreThreshold,
+    });
+
+    return c.json(result);
+  },
+);
 
 // POST /search - Search traces for a project
 app.post(
@@ -151,7 +253,8 @@ app.post(
 app.get(
   "/:traceId",
   describeRoute({
-    description: "Get a single trace by ID. Defaults to AI-readable digest format.",
+    description:
+      "Get a single trace by ID. Defaults to AI-readable digest format.",
     parameters: [
       {
         name: "traceId",
@@ -190,9 +293,7 @@ app.get(
         description: "Trace not found",
         content: {
           "application/json": {
-            schema: resolver(
-              z.object({ message: z.string() }),
-            ),
+            schema: resolver(z.object({ message: z.string() })),
           },
         },
       },
@@ -207,10 +308,7 @@ app.get(
       formatParam ??
       (llmModeParam === "true" || llmModeParam === "1" ? "digest" : "json");
 
-    logger.info(
-      { projectId: project.id, traceId },
-      "Getting trace by ID",
-    );
+    logger.info({ projectId: project.id, traceId }, "Getting trace by ID");
 
     const protections = await getProtectionsForProject(prisma, {
       projectId: project.id,
